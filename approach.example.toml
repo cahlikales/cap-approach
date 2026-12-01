@@ -1,0 +1,39 @@
+# Copy to approach.toml and edit.
+host = "127.0.0.1"
+port = 6501
+
+direction = "Z-"                    # REQUIRED: coarse direction TOWARD the sample. Check it!
+motor_group = 0
+signal_name = "LI Demod 1 Y (A)"    # exact name from: python cap_approach.py list-signals
+
+# your modulation
+manage_lockin = true                # switched ON for the coarse part, OFF before any tunnelling
+modulator = 1
+mod_amp = 1.0
+mod_freq_Hz = 500.0
+settle_s = 1.0                      # wait after each block: vibrations + ~5 lock-in time constants
+n_avg = 5
+
+# stepping
+start_block = 50
+max_block = 500
+min_block = 10
+max_total_steps = 20000             # a bit more than your full travel
+
+# UNKNOWN sample (derivative only). R = (change per step now) / (change per step at the start)
+slow_ratio = 1.5                    # start slowing down here
+stop_ratio = 3.0                    # stop here. After a few landings, set it from `report`.
+
+# KNOWN sample (reference learned from earlier approaches on the same tip + sample)
+ref_safety = 1.2
+approach_fraction = 0.4
+stop_margin_steps = 60              # keep this below one Z range in steps
+
+# finishing
+finish = "script"                   # "script" (learns every landing), "nanonis", or "none"
+ask_before_finish = true
+final_steps_per_cycle = 2           # MUST be well below one Z range in steps
+final_max_steps = 3000
+z_settle_s = 3.0
+
+current_limit_A = 2e-9              # needs a small DC bias to mean anything
