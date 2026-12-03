@@ -37,7 +37,7 @@ Commands
   python cap_approach.py learn  cap_log_....csv --contact-steps N --sample Au111_A
   python cap_approach.py record-retract --config approach.toml --sample Au111_A   # from tunnelling
 
-Needs: Python 3.11+, numpy, nanonis-spm.
+Needs: Python 3.8+, numpy, nanonis-spm (and tomli on Python < 3.11).
 """
 from __future__ import annotations
 
@@ -137,7 +137,13 @@ class Config:
 def load_config(path, overrides):
     data = {}
     if path:
-        import tomllib
+        try:
+            import tomllib                      # Python 3.11+
+        except ModuleNotFoundError:
+            try:
+                import tomli as tomllib         # older Python: pip install tomli
+            except ModuleNotFoundError:
+                raise SystemExit("Python < 3.11: run  python -m pip install tomli")
         with open(path, "rb") as f:
             data = tomllib.load(f)
     known = {f.name for f in fields(Config)}
