@@ -101,6 +101,7 @@ class Config:
     approach_fraction: float = 0.4   # block = fraction * estimated remaining steps
     stop_margin_steps: int = 60      # stop when estimated remaining < this
     mismatch_check: bool = True      # fall back to UNKNOWN mode if live data disagree with reference
+    ref_new_weight: float = 0.5      # learning: weight of the newest landing in the running average
 
     confirm_stop: int = 2            # stop condition must hold this many points in a row
 
@@ -265,6 +266,43 @@ class Reference:
             return float(r[i])
         f = (kk[i] - k) / (kk[i] - kk[i + 1])
         return float(np.exp(np.log(r[i]) + f * (np.log(r[i + 1]) - np.log(r[i]))))
+
+    def merged_with(self, old: "Reference", new_weight=0.5, out=print) -> "Reference":
+        """Combine this (new) curve with the stored one:
+        * where both have data: running average, k = w*k_new + (1-w)*k_old (w = new_weight, so
+          older landings fade out as 1/2, 1/4, 1/8 ...), unless they disagree by more than 2x
+          in which case the new curve is taken and a warning is printed;
+        * outside the new curve's range (typically closer to contact than this run reached):
+          the old points are kept, so near-contact knowledge is never lost."""
+        if old.sign != self.sign or (old.signal_name and old.signal_name != self.signal_name):
+            return self
+        r_new = np.array(self.remaining, float)
+        k_new = np.array(self.slope, float)
+        r_old = np.array(old.remaining, float)
+        k_old = np.array(old.slope, float)
+        lo, hi = r_new.min(), r_new.max()
+        inside = (r_new >= r_old.min()) & (r_new <= r_old.max())
+        k_avg = k_new.copy()
+        averaged = 0
+        if inside.any() and len(r_old) >= 2:
+            k_old_at = np.exp(np.interp(np.log(r_new[inside]), np.log(r_old),
+                                        np.log(np.maximum(k_old, 1e-300))))
+            ratio = np.median(k_new[inside] / k_old_at)
+            if 0.5 <= ratio <= 2.0:
+                k_avg[inside] = new_weight * k_new[inside] + (1 - new_weight) * k_old_at
+                averaged = int(inside.sum())
+            else:
+                out(f"WARNING: this landing's curve differs from the stored one by {ratio:.2f}x "
+                    "(tip or sample changed?). Using the new curve without averaging.")
+        kept = [(r, k) for r, k in zip(r_old, k_old) if r < 0.9 * lo or r > 1.1 * hi]
+        pts = sorted(list(zip(r_new, k_avg)) + kept)
+        kk = _pav_decreasing(np.array([p[1] for p in pts]), np.ones(len(pts)))
+        return Reference(remaining=[float(p[0]) for p in pts], slope=[float(x) for x in kk],
+                         sign=self.sign, k_far=self.k_far, signal_name=self.signal_name,
+                         mod_amp=self.mod_amp, mod_freq_Hz=self.mod_freq_Hz,
+                         source=f"{self.source}; averaged {averaged} points with the previous "
+                                f"reference, kept {len(kept)} of its points outside this run's range",
+                         created=self.created)
 
     def save(self, path):
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
@@ -524,6 +562,14 @@ def run(cfg: Config, inst, out=print, ask=_ask):
             D = doubling_distance(kmid, kvals, k_noise)
             R = k / k_far if k_far else math.nan
             r_ref = ref.remaining_for(max(k, 0.0) * cfg.ref_safety) if (ref and mode == "KNOWN") else math.nan
+            # Past the closest point the reference covers: the reference knows nothing closer, so
+            # continue with the derivative (UNKNOWN) rules instead of stopping. KNOWN mode can
+            # therefore never stop further out than UNKNOWN mode would.
+            if (mode == "KNOWN" and math.isfinite(r_ref) and ref.remaining[0] > cfg.stop_margin_steps
+                    and max(k, 0.0) * cfg.ref_safety >= ref.slope[0]):
+                mode = "UNKNOWN"
+                r_ref = math.nan
+                note += " past the closest reference point -> derivative rules"
 
             # accel guard
             next_min = (len(kvals) >= 2 and kvals[-2] > 3 * k_noise
@@ -551,10 +597,7 @@ def run(cfg: Config, inst, out=print, ask=_ask):
 
             # ---------------- stop
             if mode == "KNOWN" and math.isfinite(r_ref):
-                beyond = max(k, 0.0) * cfg.ref_safety >= ref.slope[0] and ref.remaining[0] > cfg.stop_margin_steps
-                stop = r_ref < cfg.stop_margin_steps or beyond
-                if beyond:
-                    row["note"] = (row["note"] + " closest reference point reached").strip()
+                stop = r_ref < cfg.stop_margin_steps
             else:
                 stop = math.isfinite(R) and R >= cfg.stop_ratio
             below = below + 1 if stop else 0
@@ -671,8 +714,10 @@ def _read_log(path):
     return n, S
 
 
-def learn(log_path, contact_steps, cfg: Config, sample=None, out=print):
-    """Turn an approach log + the step count at contact into the sample reference."""
+def learn(log_path, contact_steps, cfg: Config, sample=None, out=print, replace=False):
+    """Turn an approach log + the step count at contact into the sample reference.
+    By default the new curve is merged with the previous one, so near-contact data from an
+    earlier run is not lost when this run stopped further out."""
     n, S = _read_log(log_path)
     rem = contact_steps - n
     keep = rem > 0
@@ -681,9 +726,15 @@ def learn(log_path, contact_steps, cfg: Config, sample=None, out=print):
                                 source=f"{os.path.basename(log_path)}, contact at {contact_steps:.0f}")
     p = ref_path(cfg, sample)
     if os.path.exists(p):
+        if not replace:
+            try:
+                ref = ref.merged_with(Reference.load(p), cfg.ref_new_weight, out=out)
+            except Exception as e:  # noqa: BLE001
+                out(f"Could not merge with the previous reference ({e}); replacing it.")
         os.replace(p, p.replace(".json", f".prev_{time.strftime('%Y%m%d_%H%M%S')}.json"))
     ref.save(p)
-    out(f"Reference saved: {p} ({ref.remaining[0]:.0f}-{ref.remaining[-1]:.0f} steps from contact)")
+    out(f"Reference saved: {p} ({ref.remaining[0]:.0f}-{ref.remaining[-1]:.0f} steps from contact). "
+        f"{ref.source}")
     return ref
 
 
@@ -766,6 +817,7 @@ def main(argv=None):
     g = lr.add_mutually_exclusive_group(required=True)
     g.add_argument("--contact-steps", type=float, help="total steps at contact")
     g.add_argument("--final-steps", type=float, help="steps the final (auto-)approach took after the log")
+    lr.add_argument("--replace", action="store_true", help="replace the old reference instead of merging")
 
     rp = sub.add_parser("report")
     rp.add_argument("log")
@@ -804,7 +856,7 @@ def main(argv=None):
 
     if args.cmd == "learn":
         cfg = load_config(args.config, {})
-        learn(args.log, contact_from(args, args.log), cfg, sample=args.sample)
+        learn(args.log, contact_from(args, args.log), cfg, sample=args.sample, replace=args.replace)
         return 0
 
     over = {"sample": getattr(args, "sample", None), "finish": getattr(args, "finish", None),
