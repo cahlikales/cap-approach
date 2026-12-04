@@ -473,7 +473,8 @@ def _ask(prompt):
     return input(prompt + " [y/N] ").strip().lower() == "y"
 
 
-def run(cfg: Config, inst, out=print, ask=_ask):
+def run(cfg: Config, inst, out=print, ask=_ask, on_row=None):
+    """on_row(row): optional callback with every logged point (for live plots)."""
     cfg.validate()
     os.makedirs(cfg.log_dir, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
@@ -675,6 +676,8 @@ def run(cfg: Config, inst, out=print, ask=_ask):
             rows.append(row)
             wr.writerow({kk: _f(v) for kk, v in row.items()})
             logf.flush()
+            if on_row:
+                on_row(row)
             out(f"[{t:6.0f}s] steps={total:6d} (+{block:3d}) {mode[0]} k={k:+.3g} R={R:5.2f} "
                 f"D={D:8.0f} " + (f"r_ref={r_ref:6.0f} " if math.isfinite(r_ref) else "") + note)
 
@@ -727,6 +730,8 @@ def run(cfg: Config, inst, out=print, ask=_ask):
                    D=math.nan, r_ref=math.nan, mode="FINAL", note="")
         with open(log_path, "a", newline="") as f:
             csv.DictWriter(f, LOG_FIELDS).writerow({kk: _f(v) for kk, v in row.items()})
+        if on_row:
+            on_row(row)
 
     final = final_approach(cfg, inst, out, record if (cfg.record_final and cfg.manage_lockin) else None)
     if final is None:
