@@ -46,6 +46,7 @@ import csv
 import json
 import math
 import os
+import re
 import socket
 import sys
 import time
@@ -62,10 +63,15 @@ OPPOSITE = {"X+": "X-", "X-": "X+", "Y+": "Y-", "Y-": "Y+", "Z+": "Z-", "Z-": "Z
 class Config:
     host: str = "127.0.0.1"
     port: int = 6501
-    direction: str = ""              # REQUIRED: coarse direction TOWARD the sample ("Z-" or "Z+")
+    direction: str = "Z-"            # coarse direction toward the sample
     motor_group: int = 0
-    signal_name: str = ""            # lock-in channel, exact name from list-signals
+    signal_name: str = "LI Demod 1 Y (A)"   # a channel of the lock-in demodulator to use (X or Y)
     signal_index: int = -1
+    use_magnitude: bool = True       # read X and Y of that demodulator and use sqrt(X^2+Y^2):
+                                     # independent of the lock-in phase and of which channel is shown
+    min_signal: float = 1e-11        # abort if the lock-in signal is smaller (modulation not reaching?)
+    min_far_change_sigma: float = 10.0  # abort if the first far_span steps change the signal by less
+                                        # than this many noise sigmas (dead / wrong signal)
     sample: str = ""                 # sample name -> reference file references/<sample>.json
     reference_dir: str = "references"
     log_dir: str = "logs"
@@ -85,7 +91,7 @@ class Config:
     start_block: int = 50
     max_block: int = 500
     min_block: int = 10
-    max_total_steps: int = 20000
+    max_total_steps: int = 30000
     slope_min_span: int = 60         # local slope uses the last points spanning >= this many steps
     far_span: int = 1000             # k_far = slope over the first this-many steps of the run
 
@@ -98,6 +104,8 @@ class Config:
 
     # KNOWN-sample mode (reference)
     ref_safety: float = 1.2          # look up the reference with k * ref_safety (-> shorter distance)
+    ref_near_factor: float = 2.0     # use the reference only once k > this x its far-field slope: far
+                                     # away the curve is not reproducible between runs (bumps, +-30%)
     approach_fraction: float = 0.4   # block = fraction * estimated remaining steps
     stop_margin_steps: int = 60      # stop when estimated remaining < this
     mismatch_check: bool = True      # fall back to UNKNOWN mode if live data disagree with reference
@@ -125,6 +133,8 @@ class Config:
                              + ", ".join(DIRECTIONS))
         if not self.signal_name and self.signal_index < 0:
             raise ValueError("Set 'signal_name' (see list-signals)")
+        if not (self.ref_near_factor >= 1):
+            raise ValueError("ref_near_factor must be >= 1")
         if self.finish not in ("script", "nanonis", "none"):
             raise ValueError("finish must be script, nanonis or none")
         if not (1 <= self.min_block <= self.start_block <= self.max_block <= 65535):
@@ -274,8 +284,10 @@ class Reference:
           in which case the new curve is taken and a warning is printed;
         * outside the new curve's range (typically closer to contact than this run reached):
           the old points are kept, so near-contact knowledge is never lost."""
-        if old.sign != self.sign or (old.signal_name and old.signal_name != self.signal_name):
+        if old.signal_name and self.signal_name and not same_demod(old.signal_name, self.signal_name):
             return self
+        if old.sign != self.sign and old.signal_name == self.signal_name:
+            return self       # same reading but opposite direction: something changed, start over
         r_new = np.array(self.remaining, float)
         k_new = np.array(self.slope, float)
         r_old = np.array(old.remaining, float)
@@ -319,6 +331,24 @@ def ref_path(cfg, sample=None):
     return os.path.join(cfg.reference_dir, f"{sample or cfg.sample}.json")
 
 
+XY_RE = re.compile(r"^(.*?)\s+([XY])\s*(\(.*\))?\s*$")
+
+
+def demod_base(name):
+    """'LI Demod 1 Y (A)' -> 'LI Demod 1'; anything else -> the name itself."""
+    m = XY_RE.match(name.strip())
+    return m.group(1) if m else name.strip()
+
+
+def signal_key(cfg):
+    """How the signal is identified in reference files."""
+    return f"|{demod_base(cfg.signal_name)}|" if cfg.use_magnitude else cfg.signal_name
+
+
+def same_demod(a, b):
+    return demod_base(a.strip("|")) == demod_base(b.strip("|"))
+
+
 # --------------------------------------------------------------------- instrument
 class NanonisError(RuntimeError):
     pass
@@ -348,18 +378,36 @@ class Nanonis:
     def signal_names(self):
         return list(self._call("Signals_NamesGet")[2])
 
-    def resolve_signal(self, name, index):
+    def resolve_signal(self, name, index=-1, magnitude=False):
+        """Select the signal to read. With magnitude=True, the X and Y channels of the same
+        lock-in demodulator are both read and sqrt(X^2+Y^2) is returned (phase independent)."""
         names = self.signal_names()
+        self.pair = None
         if index >= 0:
-            self.idx = index
-            return names[index]
+            name = names[index]
         hits = [i for i, s in enumerate(names) if s.strip() == name.strip()]
         if not hits:
             raise NanonisError(f"Signal '{name}' not found; run list-signals")
         self.idx = hits[0]
+        m = XY_RE.match(name.strip())
+        if magnitude and m:
+            base, unit = m.group(1), (m.group(3) or "")
+            want = [f"{base} X {unit}".strip(), f"{base} Y {unit}".strip()]
+            idx = [next((i for i, s in enumerate(names) if s.strip() == w), None) for w in want]
+            if None in idx:
+                raise NanonisError(f"Could not find both {want[0]!r} and {want[1]!r} for the magnitude")
+            self.pair = idx
+            return f"sqrt(X^2+Y^2) of {base} (signals {idx[0]} and {idx[1]})"
         return names[self.idx]
 
     def read(self, n_avg):
+        if self.pair:
+            vals = []
+            for _ in range(n_avg):
+                out = self._call("Signals_ValsGet", list(self.pair), 1)[1]
+                x, y = [float(v[0] if isinstance(v, (tuple, list)) else v) for v in out]
+                vals.append(math.hypot(x, y))
+            return float(np.mean(vals))
         v = np.array([self._call("Signals_ValGet", self.idx, 1)[0] for _ in range(n_avg)], float)
         return float(v.mean())
 
@@ -437,10 +485,15 @@ def run(cfg: Config, inst, out=print, ask=_ask):
     ref = None
     if cfg.sample and os.path.exists(ref_path(cfg)):
         ref = Reference.load(ref_path(cfg))
-        if ref.signal_name and cfg.signal_name and ref.signal_name != cfg.signal_name:
-            out(f"Reference was recorded on '{ref.signal_name}', not '{cfg.signal_name}': ignoring it.")
-            ref = None
-        elif ref.mod_amp and (abs(ref.mod_amp - cfg.mod_amp) > 1e-6
+        key = signal_key(cfg)
+        if ref.signal_name and ref.signal_name != key:
+            if same_demod(ref.signal_name, key):
+                out(f"Note: reference recorded on '{ref.signal_name}', now reading '{key}' (same "
+                    "demodulator). Using it; the mismatch check will catch a phase difference.")
+            else:
+                out(f"Reference was recorded on '{ref.signal_name}', not '{key}': ignoring it.")
+                ref = None
+        if ref and ref.mod_amp and (abs(ref.mod_amp - cfg.mod_amp) > 1e-6
                               or abs(ref.mod_freq_Hz - cfg.mod_freq_Hz) > 1e-3):
             out("Reference was recorded with a different modulation: ignoring it.")
             ref = None
@@ -458,7 +511,7 @@ def run(cfg: Config, inst, out=print, ask=_ask):
     t_start = time.monotonic()
 
     try:
-        name = inst.resolve_signal(cfg.signal_name, cfg.signal_index)
+        name = inst.resolve_signal(cfg.signal_name, cfg.signal_index, magnitude=cfg.use_magnitude)
         out(f"Signal: {name}")
         inst.withdraw()
         if cfg.manage_lockin:
@@ -466,22 +519,36 @@ def run(cfg: Config, inst, out=print, ask=_ask):
             inst.lockin_on(cfg.modulator, True)
         if not inst.lockin_is_on(cfg.modulator):
             raise Abort("Lock-in modulator is off.")
-        time.sleep(2 * cfg.settle_s)
+        time.sleep(3 * cfg.settle_s)
+        for _ in range(3):                    # discard the first readings after switching on
+            inst.read(1)
 
-        # baseline: noise and drift
+        # baseline: level, noise (robust) and drift
         tb, sb = [], []
         for _ in range(cfg.baseline_reads):
             sb.append(inst.read(cfg.n_avg))
             tb.append(time.monotonic() - t_start)
         tb, sb = np.array(tb), np.array(sb)
-        d_fit, icpt = np.polyfit(tb, sb, 1)
-        sigma = float(np.std(sb - (icpt + d_fit * tb), ddof=2))
+        if np.any(np.sign(sb) != np.sign(np.median(sb))):
+            out("WARNING: the signal changed sign during the baseline (lock-in still settling?)")
+        level = float(np.median(np.abs(sb)))
+        if level < cfg.min_signal:
+            raise Abort(f"Lock-in signal is only {level:.3g} (< min_signal {cfg.min_signal:.3g}). "
+                        "Is the modulation reaching the sample, and is this the right channel?")
+        # robust: noise from the median absolute successive difference (ignores drift and a few
+        # glitchy readings), drift from the median of pairwise slopes
+        dif = np.diff(sb)
+        sigma = float(1.4826 * np.median(np.abs(dif - np.median(dif))) / math.sqrt(2))
+        if not sigma > 0:
+            sigma = float(np.std(dif) / math.sqrt(2))
+        d_fit = float(np.median(dif / np.diff(tb)))
         drift = float(d_fit) if cfg.correct_drift else 0.0
         if not sigma > 0:
             raise Abort("Baseline noise is zero: wrong signal?")
         out(f"Baseline noise {sigma:.3g}, drift {d_fit:.3g}/s ({'corrected' if cfg.correct_drift else 'not corrected'})")
 
-        sign = ref.sign if ref else 0
+        sign = 0              # always measured from this run's far field, never taken on trust
+        ref_key_same = bool(ref) and ref.signal_name == signal_key(cfg)
         k_far = None
         far_block = cfg.start_block
         kvals, kmid = [], []
@@ -544,9 +611,17 @@ def run(cfg: Config, inst, out=print, ask=_ask):
             hs = [r["signal_corr"] for r in rows] + [sc]
 
             # far-field slope from the first far_span steps
-            if k_far is None and total >= cfg.far_span and len(hn) >= 3:
-                kf = float(np.polyfit(hn, hs, 1)[0])
+            if k_far is None and total >= cfg.far_span and len(hn) >= 4:
+                # median of the block-to-block slopes (first block skipped): one glitchy reading
+                # cannot spoil it, unlike a straight-line fit
+                hn_a, hs_a = np.array(hn, float), np.array(hs, float)
+                kf = float(np.median(np.diff(hs_a[1:]) / np.diff(hn_a[1:])))
                 k_noise_far = 3 * sigma / max(total, 1)
+                change = abs(kf) * (hn_a[-1] - hn_a[1])
+                if change < cfg.min_far_change_sigma * sigma:
+                    raise Abort(f"The signal hardly changes while walking ({change:.3g} over "
+                                f"{hn_a[-1] - hn_a[1]:.0f} steps, noise {sigma:.3g}). Wrong channel, "
+                                "modulation off, or the motor is not moving?")
                 if not sign:
                     sign = 1 if kf > 0 else -1
                     if abs(kf) < k_noise_far:
@@ -554,6 +629,11 @@ def run(cfg: Config, inst, out=print, ask=_ask):
                             "signal rises on approach. Set the sign if this is wrong.")
                 k_far = max(kf * sign, k_noise_far)
                 note = f"k_far={k_far:.3g}/step sign={'+' if sign > 0 else '-'}"
+                if ref and ref_key_same and ref.sign != sign:
+                    out("WARNING: the signal moves the opposite way to the reference (phase changed?). "
+                        "Ignoring the reference for this run.")
+                    ref, mode = None, "UNKNOWN"
+                    note += " sign differs from reference -> UNKNOWN mode"
 
             k = local_slope(hn, hs, cfg.slope_min_span) * (sign or 1)
             k_noise = 2 * sigma / max(block, 1)
@@ -562,6 +642,9 @@ def run(cfg: Config, inst, out=print, ask=_ask):
             D = doubling_distance(kmid, kvals, k_noise)
             R = k / k_far if k_far else math.nan
             r_ref = ref.remaining_for(max(k, 0.0) * cfg.ref_safety) if (ref and mode == "KNOWN") else math.nan
+            # far from the surface the curve is not reproducible between runs: use it only close in
+            if math.isfinite(r_ref) and max(k, 0.0) * cfg.ref_safety < cfg.ref_near_factor * ref.k_far:
+                r_ref = math.nan
             # Past the closest point the reference covers: the reference knows nothing closer, so
             # continue with the derivative (UNKNOWN) rules instead of stopping. KNOWN mode can
             # therefore never stop further out than UNKNOWN mode would.
@@ -721,7 +804,7 @@ def learn(log_path, contact_steps, cfg: Config, sample=None, out=print, replace=
     n, S = _read_log(log_path)
     rem = contact_steps - n
     keep = rem > 0
-    ref = Reference.from_points(rem[keep], S[keep], signal_name=cfg.signal_name, mod_amp=cfg.mod_amp,
+    ref = Reference.from_points(rem[keep], S[keep], signal_name=signal_key(cfg), mod_amp=cfg.mod_amp,
                                 mod_freq_Hz=cfg.mod_freq_Hz,
                                 source=f"{os.path.basename(log_path)}, contact at {contact_steps:.0f}")
     p = ref_path(cfg, sample)
@@ -763,7 +846,7 @@ def record_retract(cfg: Config, inst, steps=6000, block=50, ratio=1.0, out=print
     if not cfg.sample:
         raise ValueError("Give --sample")
     away = OPPOSITE[cfg.direction]
-    name = inst.resolve_signal(cfg.signal_name, cfg.signal_index)
+    name = inst.resolve_signal(cfg.signal_name, cfg.signal_index, magnitude=cfg.use_magnitude)
     out(f"Signal {name}; walking {steps} steps {away} in blocks of {block}")
     inst.withdraw()
     if cfg.manage_lockin:
@@ -788,7 +871,7 @@ def record_retract(cfg: Config, inst, steps=6000, block=50, ratio=1.0, out=print
     finally:
         if cfg.manage_lockin:
             inst.lockin_on(cfg.modulator, False)
-    ref = Reference.from_points(np.array(ns, float) * ratio, ss, signal_name=cfg.signal_name,
+    ref = Reference.from_points(np.array(ns, float) * ratio, ss, signal_name=signal_key(cfg),
                                 mod_amp=cfg.mod_amp, mod_freq_Hz=cfg.mod_freq_Hz,
                                 source=f"record-retract {block}-step blocks, ratio {ratio}")
     ref.save(ref_path(cfg))

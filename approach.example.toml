@@ -2,9 +2,12 @@
 host = "127.0.0.1"
 port = 6501
 
-direction = "Z-"                    # REQUIRED: coarse direction TOWARD the sample. Check it!
+# direction = "Z-"                  # coarse direction toward the sample (default Z-)
 motor_group = 0
-signal_name = "LI Demod 1 Y (A)"    # exact name from: python cap_approach.py list-signals
+signal_name = "LI Demod 1 Y (A)"    # X or Y of your demodulator (see: python cap_approach.py list-signals)
+use_magnitude = true                # use sqrt(X^2+Y^2): independent of the phase and of X vs Y
+min_signal = 1e-11                  # abort below this (modulation not reaching the sample?)
+min_far_change_sigma = 10           # abort if the first ~1000 steps hardly change the signal
 
 # your modulation
 manage_lockin = true                # switched ON for the coarse part, OFF before any tunnelling
@@ -18,7 +21,7 @@ n_avg = 5
 start_block = 50
 max_block = 500
 min_block = 10
-max_total_steps = 20000             # a bit more than your full travel
+max_total_steps = 30000             # a bit more than your full travel
 
 # UNKNOWN sample (derivative only). R = (change per step now) / (change per step at the start)
 slow_ratio = 1.5                    # start slowing down here
@@ -26,6 +29,8 @@ stop_ratio = 3.0                    # stop here. After a few landings, set it fr
 
 # KNOWN sample (reference learned from earlier approaches on the same tip + sample)
 ref_safety = 1.2
+ref_near_factor = 2.0               # use the reference only once k > 2x its far-field slope
+ref_new_weight = 0.5                # averaging: weight of the newest landing in the reference
 approach_fraction = 0.4
 stop_margin_steps = 60              # keep this below one Z range in steps
 
