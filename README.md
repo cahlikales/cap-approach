@@ -23,7 +23,7 @@ References recorded on a single channel (X or Y) of the same demodulator are sti
 
 ## Two modes, chosen automatically
 
-- **UNKNOWN sample (no reference).** Full speed while `R < slow_ratio`. After that the block shrinks as `R` grows and is never more than `0.3·D`. It stops at `R ≥ stop_ratio`. This works on any sample, but stops on the high side.
+- **UNKNOWN sample (no reference).** Full speed while `R < slow_ratio`. After that the block shrinks as `R` grows and is never more than `0.3·D`. It stops at `R ≥ stop_ratio`, confirmed by one more point taken with `min_block` steps; if `R` is clearly past the line (`R ≥ 1.5·stop_ratio`, coming from the slow-down zone) it stops at once. This works on any sample, but stops on the high side.
 - **KNOWN sample (`references/<sample>.json` exists).** `k` is looked up in the k-vs-remaining-steps curve recorded on earlier approaches with the same tip and sample. The script then knows the remaining distance, walks in fast, and stops about `stop_margin_steps` out.
   - It falls back to UNKNOWN mode if the remaining-distance estimate stops shrinking roughly as fast as the tip walks (reference doesn't fit this sample or spot).
   - **The reference is only used in the near field**, once `k` exceeds `ref_near_factor` (2) × the reference's far-field slope. Further out, the curves differ by 20–30% between runs (bumps, drift), so the derivative rules are used there.

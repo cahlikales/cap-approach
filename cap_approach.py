@@ -14,7 +14,8 @@ After each block of coarse steps the script computes
 Two modes, chosen automatically:
 
   UNKNOWN sample (no reference): full speed while R < slow_ratio, then the block shrinks
-      as R grows, never larger than a fraction of D; stops at R >= stop_ratio.
+      as R grows, never larger than a fraction of D; stops at R >= stop_ratio, confirmed by
+      one more point taken with min_block steps (no confirmation if R is clearly past the line).
       Works on any sample, stops a bit higher. Tune stop_ratio on your own samples with `report`.
 
   KNOWN sample (reference from an earlier approach on the same tip + sample): k is looked
@@ -111,7 +112,10 @@ class Config:
     mismatch_check: bool = True      # fall back to UNKNOWN mode if live data disagree with reference
     ref_new_weight: float = 0.5      # learning: weight of the newest landing in the running average
 
-    confirm_stop: int = 2            # stop condition must hold this many points in a row
+    confirm_stop: int = 2            # stop condition must hold this many points in a row; the
+                                     # confirming points are taken with min_block steps
+    clear_stop_factor: float = 1.5   # UNKNOWN mode: R >= this x stop_ratio, with the previous R already
+                                     # >= slow_ratio, stops at once (no confirmation). 0 = always confirm
 
     # finishing
     finish: str = "script"           # "script", "nanonis", "none"
@@ -583,6 +587,8 @@ def run(cfg: Config, inst, out=print, ask=_ask, on_row=None):
                 block = min(block, 2 * max(rows[-1]["block"], cfg.min_block))   # grow at most x2
                 if next_min:
                     block, note = cfg.min_block, "accel"
+                if below:                           # stop condition met once: confirm with a small step
+                    block, note = cfg.min_block, "confirm"
                 block = int(np.clip(block, cfg.min_block, cfg.max_block))
                 far_block = block
             block = min(block, cfg.max_total_steps - total)
@@ -682,14 +688,23 @@ def run(cfg: Config, inst, out=print, ask=_ask, on_row=None):
                 f"D={D:8.0f} " + (f"r_ref={r_ref:6.0f} " if math.isfinite(r_ref) else "") + note)
 
             # ---------------- stop
-            if mode == "KNOWN" and math.isfinite(r_ref):
+            by_ref = mode == "KNOWN" and math.isfinite(r_ref)
+            if by_ref:
                 stop = r_ref < cfg.stop_margin_steps
             else:
                 stop = math.isfinite(R) and R >= cfg.stop_ratio
+            # unambiguous crossing (R well past the stop line, coming from the slow-down zone,
+            # not an isolated spike from the far field): confirming would only cost distance
+            prev_R = rows[-2]["R"] if len(rows) >= 2 else math.nan
+            clear = (stop and not by_ref and cfg.clear_stop_factor > 0
+                     and R >= cfg.clear_stop_factor * cfg.stop_ratio
+                     and math.isfinite(prev_R) and prev_R >= cfg.slow_ratio)
             below = below + 1 if stop else 0
-            if below >= cfg.confirm_stop:
-                result.update(status="stopped", reason=(f"est. {r_ref:.0f} steps left" if mode == "KNOWN"
-                                                        else f"R = {R:.2f} >= {cfg.stop_ratio}"))
+            if below >= cfg.confirm_stop or clear:
+                result.update(status="stopped", reason=(f"est. {r_ref:.0f} steps left" if by_ref
+                                                        else f"R = {R:.2f} >= {cfg.stop_ratio}"
+                                                        + (" (clear, not confirmed)" if clear and
+                                                           below < cfg.confirm_stop else "")))
                 break
     except KeyboardInterrupt:
         inst.stop_motor()

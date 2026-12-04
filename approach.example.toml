@@ -26,6 +26,8 @@ max_total_steps = 30000             # a bit more than your full travel
 # UNKNOWN sample (derivative only). R = (change per step now) / (change per step at the start)
 slow_ratio = 1.5                    # start slowing down here
 stop_ratio = 3.0                    # stop here. After a few landings, set it from `report`.
+# confirm_stop = 2                  # points in a row; the confirming point uses min_block steps
+# clear_stop_factor = 1.5           # R >= this x stop_ratio stops at once (0 = always confirm)
 
 # KNOWN sample (reference learned from earlier approaches on the same tip + sample)
 ref_safety = 1.2
